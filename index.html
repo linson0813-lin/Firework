@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<title>煙火模擬器</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #000;
+    height: 100%;
+    cursor: crosshair;
+  }
+  canvas {
+    display: block;
+  }
+  #hint {
+    position: fixed;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255,255,255,0.7);
+    font-family: "Microsoft JhengHei", "PingFang TC", sans-serif;
+    font-size: 15px;
+    pointer-events: none;
+    user-select: none;
+    text-shadow: 0 0 6px rgba(0,0,0,0.8);
+    transition: opacity 1s ease;
+  }
+</style>
+</head>
+<body>
+<div id="hint">點擊或觸碰螢幕，讓煙火綻放 ✨🔊</div>
+<canvas id="canvas"></canvas>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+const hint = document.getElementById('hint');
+let hintShown = true;
+
+// ===== 音效系統 (Web Audio API 合成音效，無需外部音檔) =====
+let audioCtx = null;
+function getAudioCtx() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  if (audioCtx.state === 'suspended') {
+    audioCtx.resume();
+  }
+  return audioCtx;
+}
+
+// 發射「咻~」上升音
+function playLaunchSound() {
+  const ctxA = getAudioCtx();
+  const now = ctxA.currentTime;
+  const osc = ctxA.createOscillator();
+  const gain = ctxA.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(300, now);
+  osc.frequency.exponentialRampToValueAtTime(900, now + 0.5);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.12, now + 0.05);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+  osc.connect(gain);
+  gain.connect(ctxA.destination);
+  osc.start(now);
+  osc.stop(now + 0.6);
+}
+
+// 產生白噪音緩衝，用於爆炸聲的「碎裂感」
+let noiseBuffer = null;
+function getNoiseBuffer(ctxA) {
+  if (!noiseBuffer) {
+    const bufferSize = ctxA.sampleRate * 1.5;
+    noiseBuffer = ctxA.createBuffer(1, bufferSize, ctxA.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+  }
+  return noiseBuffer;
+}
+
+// 爆炸聲：低頻「砰」+ 噪音碎裂 + 隨機劈啪聲
+function playExplosionSound(intensity = 1) {
+  const ctxA = getAudioCtx();
+  const now = ctxA.currentTime;
+
+  // 低頻砰聲
+  const boomOsc = ctxA.createOscillator();
+  const boomGain = ctxA.createGain();
+  boomOsc.type = 'sine';
+  boomOsc.frequency.setValueAtTime(rand(70, 110), now);
+  boomOsc.frequency.exponentialRampToValueAtTime(30, now + 0.4);
+  boomGain.gain.setValueAtTime(0.0001, now);
+  boomGain.gain.exponentialRampToValueAtTime(0.5 * intensity, now + 0.02);
+  boomGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.5);
+  boomOsc.connect(boomGain);
+  boomGain.connect(ctxA.destination);
+  boomOsc.start(now);
+  boomOsc.stop(now + 0.55);
+
+  // 噪音碎裂聲（透過濾波器塑形）
+  const noiseSource = ctxA.createBufferSource();
+  noiseSource.buffer = getNoiseBuffer(ctxA);
+  const noiseFilter = ctxA.createBiquadFilter();
+  noiseFilter.type = 'bandpass';
+  noiseFilter.frequency.setValueAtTime(rand(1200, 2200), now);
+  noiseFilter.Q.value = 0.6;
+  const noiseGain = ctxA.createGain();
+  noiseGain.gain.setValueAtTime(0.0001, now);
+  noiseGain.gain.exponentialRampToValueAtTime(0.35 * intensity, now + 0.01);
+  noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + rand(0.6, 1.0));
+  noiseSource.connect(noiseFilter);
+  noiseFilter.connect(noiseGain);
+  noiseGain.connect(ctxA.destination);
+  noiseSource.start(now);
+  noiseSource.stop(now + 1.1);
+
+  // 隨機劈啪聲（模擬火花爆裂）
+  const crackleCount = Math.floor(rand(4, 9));
+  for (let i = 0; i < crackleCount; i++) {
+    const delay = rand(0.05, 0.5);
+    const cOsc = ctxA.createOscillator();
+    const cGain = ctxA.createGain();
+    cOsc.type = 'square';
+    cOsc.frequency.setValueAtTime(rand(1500, 4000), now + delay);
+    cGain.gain.setValueAtTime(0.0001, now + delay);
+    cGain.gain.exponentialRampToValueAtTime(0.04 * intensity, now + delay + 0.005);
+    cGain.gain.exponentialRampToValueAtTime(0.0001, now + delay + 0.08);
+    cOsc.connect(cGain);
+    cGain.connect(ctxA.destination);
+    cOsc.start(now + delay);
+    cOsc.stop(now + delay + 0.1);
+  }
+}
+
+// 粒子陣列
+let particles = [];
+let rockets = [];
+
+function rand(min, max) {
+  return Math.random() * (max - min) + min;
+}
+
+function randomColor() {
+  const hue = Math.floor(rand(0, 360));
+  return `hsl(${hue}, 100%, 60%)`;
+}
+
+// 上升的煙火發射體
+class Rocket {
+  constructor(x, targetY) {
+    this.x = x;
+    this.y = H;
+    this.targetY = targetY;
+    this.speed = rand(9, 13);
+    this.color = randomColor();
+    this.trail = [];
+  }
+  update() {
+    this.trail.push({ x: this.x, y: this.y });
+    if (this.trail.length > 8) this.trail.shift();
+    this.y -= this.speed;
+    this.x += rand(-0.5, 0.5);
+    return this.y <= this.targetY;
+  }
+  draw() {
+    ctx.save();
+    for (let i = 0; i < this.trail.length; i++) {
+      const t = this.trail[i];
+      ctx.globalAlpha = (i / this.trail.length) * 0.6;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, 2, 0, Math.PI * 2);
+      ctx.fillStyle = this.color;
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// 爆炸粒子
+class Particle {
+  constructor(x, y, color, opts = {}) {
+    this.x = x;
+    this.y = y;
+    this.color = color;
+    const angle = opts.angle !== undefined ? opts.angle : rand(0, Math.PI * 2);
+    const speed = opts.speed !== undefined ? opts.speed : rand(2, 9);
+    this.vx = Math.cos(angle) * speed;
+    this.vy = Math.sin(angle) * speed;
+    this.alpha = 1;
+    this.decay = rand(0.008, 0.02);
+    this.gravity = 0.05;
+    this.size = rand(1.5, 3.5);
+    this.friction = 0.98;
+    this.spark = opts.spark || false;
+    this.flicker = Math.random() < 0.3;
+  }
+  update() {
+    this.vx *= this.friction;
+    this.vy *= this.friction;
+    this.vy += this.gravity;
+    this.x += this.vx;
+    this.y += this.vy;
+    this.alpha -= this.decay;
+    return this.alpha > 0;
+  }
+  draw() {
+    ctx.save();
+    ctx.globalAlpha = this.flicker ? this.alpha * rand(0.3, 1) : this.alpha;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+    ctx.fillStyle = this.color;
+    ctx.shadowColor = this.color;
+    ctx.shadowBlur = 12;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function explode(x, y) {
+  const baseColor = randomColor();
+  const type = Math.floor(rand(0, 4)); // 0..3 不同煙火類型
+
+  // 依螢幕水平位置做立體聲聲相 + 依高度略微調整音量強度
+  const intensity = 0.7 + (1 - y / H) * 0.5;
+  playExplosionSound(intensity);
+
+  if (type === 0) {
+    // 標準球形爆炸，多彩
+    const count = rand(60, 90);
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count + rand(-0.05, 0.05);
+      const speed = rand(3, 8);
+      particles.push(new Particle(x, y, randomColor(), { angle, speed }));
+    }
+  } else if (type === 1) {
+    // 單色球形 + 拖尾閃光
+    const color = baseColor;
+    const count = rand(70, 100);
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count;
+      const speed = rand(2, 7);
+      particles.push(new Particle(x, y, color, { angle, speed }));
+    }
+  } else if (type === 2) {
+    // 環形煙火
+    const color = baseColor;
+    const count = 50;
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count;
+      particles.push(new Particle(x, y, color, { angle, speed: 6 }));
+    }
+  } else {
+    // 雙層爆炸（彩色 + 內層白色）
+    const outerCount = 50;
+    for (let i = 0; i < outerCount; i++) {
+      const angle = (Math.PI * 2 * i) / outerCount;
+      particles.push(new Particle(x, y, randomColor(), { angle, speed: rand(5, 8) }));
+    }
+    const innerCount = 30;
+    for (let i = 0; i < innerCount; i++) {
+      const angle = (Math.PI * 2 * i) / innerCount;
+      particles.push(new Particle(x, y, '#fff', { angle, speed: rand(1, 3) }));
+    }
+  }
+
+  // 中心閃光
+  for (let i = 0; i < 6; i++) {
+    particles.push(new Particle(x, y, '#fff', { speed: rand(0, 2) }));
+  }
+}
+
+function launchRocket(x, y) {
+  rockets.push(new Rocket(x, y));
+  playLaunchSound();
+}
+
+function handleTrigger(x, y) {
+  if (hintShown) {
+    hint.style.opacity = '0';
+    hintShown = false;
+  }
+  // 目標高度：點擊處，但不要太靠近畫面底部
+  const targetY = Math.min(y, H - 60);
+  launchRocket(x, targetY);
+}
+
+canvas.addEventListener('click', (e) => {
+  handleTrigger(e.clientX, e.clientY);
+});
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    handleTrigger(t.clientX, t.clientY);
+  }
+}, { passive: false });
+
+function animate() {
+  requestAnimationFrame(animate);
+
+  // 淡出殘影效果
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+  ctx.fillRect(0, 0, W, H);
+
+  // 更新火箭
+  for (let i = rockets.length - 1; i >= 0; i--) {
+    const r = rockets[i];
+    const arrived = r.update();
+    r.draw();
+    if (arrived) {
+      explode(r.x, r.y);
+      rockets.splice(i, 1);
+    }
+  }
+
+  // 更新粒子
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    const alive = p.update();
+    if (alive) {
+      p.draw();
+    } else {
+      particles.splice(i, 1);
+    }
+  }
+}
+
+animate();
+
+// 開場自動放個歡迎煙火
+setTimeout(() => {
+  launchRocket(W * 0.5, H * 0.3);
+}, 500);
+setTimeout(() => {
+  launchRocket(W * 0.3, H * 0.35);
+}, 900);
+setTimeout(() => {
+  launchRocket(W * 0.7, H * 0.32);
+}, 1300);
+</script>
+</body>
+</html>
